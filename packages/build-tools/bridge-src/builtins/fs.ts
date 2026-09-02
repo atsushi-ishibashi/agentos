@@ -1,5 +1,15 @@
 import { deferCloseIfChildInheritedFd } from "./child-process.js";
 import { builtinCryptoModule } from "./crypto.js";
+import {
+  S_IFBLK,
+  S_IFCHR,
+  S_IFDIR,
+  S_IFIFO,
+  S_IFLNK,
+  S_IFREG,
+  S_IFSOCK,
+  _resolveStatTypeBits,
+} from "./fs-stat-type.js";
 import { _umask } from "./process.js";
 import { clearTimeout2, setTimeout2 } from "./timers.js";
 import { exposeCustomGlobal } from "../global-exposure.js";
@@ -34,7 +44,15 @@ var Stats = class {
   mtime;
   ctime;
   birthtime;
+  // Explicit entry-type hints from the host stat response. The VFS already
+  // resolved the entry type, so prefer it over the reported `mode` bits, which
+  // can be stale or inconsistent on network filesystems (e.g. NFS/EFS
+  // attribute caches reporting the directory bit for a regular file).
+  _isDirectoryHint;
+  _isSymbolicLinkHint;
   constructor(init) {
+    this._isDirectoryHint = typeof init.isDirectory === "boolean" ? init.isDirectory : void 0;
+    this._isSymbolicLinkHint = typeof init.isSymbolicLink === "boolean" ? init.isSymbolicLink : void 0;
     this.dev = init.dev ?? 0;
     this.ino = init.ino ?? 0;
     this.mode = init.mode;
@@ -57,26 +75,33 @@ var Stats = class {
     this.ctime = new Date(this.ctimeMs);
     this.birthtime = new Date(this.birthtimeMs);
   }
+  _typeBits() {
+    return _resolveStatTypeBits(
+      this.mode,
+      this._isDirectoryHint,
+      this._isSymbolicLinkHint
+    );
+  }
   isFile() {
-    return (this.mode & 61440) === 32768;
+    return this._typeBits() === S_IFREG;
   }
   isDirectory() {
-    return (this.mode & 61440) === 16384;
+    return this._typeBits() === S_IFDIR;
   }
   isSymbolicLink() {
-    return (this.mode & 61440) === 40960;
+    return this._typeBits() === S_IFLNK;
   }
   isBlockDevice() {
-    return (this.mode & 61440) === 24576;
+    return this._typeBits() === S_IFBLK;
   }
   isCharacterDevice() {
-    return (this.mode & 61440) === 8192;
+    return this._typeBits() === S_IFCHR;
   }
   isFIFO() {
-    return (this.mode & 61440) === 4096;
+    return this._typeBits() === S_IFIFO;
   }
   isSocket() {
-    return (this.mode & 61440) === 49152;
+    return this._typeBits() === S_IFSOCK;
   }
 };
 var Dirent = class {
