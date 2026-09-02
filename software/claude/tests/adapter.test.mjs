@@ -4,16 +4,24 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { Readable, Writable } from "node:stream";
 import { resolve as resolvePath } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import {
 	ClientSideConnection,
 	PROTOCOL_VERSION,
 	ndJsonStream,
 } from "@agentclientprotocol/sdk";
 import { LLMock } from "@copilotkit/llmock";
+import { startToolTurnMock } from "./fixtures/anthropic-tool-turn-server.mjs";
 
 const packageDir = resolvePath(import.meta.dirname, "..");
 const adapterPath = resolvePath(packageDir, "dist", "adapter.js");
 const claudePath = resolvePath(packageDir, "dist", "claude-cli.mjs");
+const mcpServerPath = resolvePath(
+	import.meta.dirname,
+	"fixtures",
+	"mcp-stdio-server.mjs",
+);
 
 class TestClient {
 	async writeTextFile() {
@@ -31,7 +39,11 @@ class TestClient {
 	async sessionUpdate() {}
 }
 
-async function withAdapter(run, extraEnv = {}) {
+async function withAdapter(
+	run,
+	extraEnv = {},
+	createClient = () => new TestClient(),
+) {
 	const child = spawn(process.execPath, [adapterPath], {
 		cwd: packageDir,
 			env: {
@@ -49,7 +61,7 @@ async function withAdapter(run, extraEnv = {}) {
 		stderr += chunk;
 	});
 	const connection = new ClientSideConnection(
-		() => new TestClient(),
+		createClient,
 		ndJsonStream(
 			Writable.toWeb(child.stdin),
 			Readable.toWeb(child.stdout),
@@ -237,5 +249,101 @@ test("published Claude Agent ACP prompts a second process while the first remain
 		);
 	} finally {
 		await mock.stop();
+	}
+});
+
+test("published Claude Agent ACP emits assistant text that follows a tool call", async () => {
+	const marker = "agentos-post-tool-text-check";
+	const preToolText = "Looking that up for you.";
+	const finalText = "post-tool-final-answer";
+	const mock = await startToolTurnMock({
+		marker,
+		toolName: "mcp__turnshape__ask_question",
+		preToolText,
+		finalText,
+	});
+	// Isolate the CLI config so host-level settings cannot change the tool flow.
+	const configDir = await mkdtemp(resolvePath(tmpdir(), "agentos-claude-turn-"));
+	const updates = [];
+	class RecordingClient extends TestClient {
+		// Grant the tool so the turn reaches the assistant text that follows it.
+		async requestPermission(params) {
+			const allow =
+				params.options.find((option) => option.kind === "allow_always") ??
+				params.options.find((option) => option.kind === "allow_once") ??
+				params.options[0];
+			return { outcome: { outcome: "selected", optionId: allow.optionId } };
+		}
+
+		async sessionUpdate(params) {
+			updates.push(params.update);
+		}
+	}
+	try {
+		await withAdapter(
+			async (connection) => {
+				await connection.initialize({
+					protocolVersion: PROTOCOL_VERSION,
+					clientCapabilities: {},
+					clientInfo: { name: "agentos-test", version: "0.0.1" },
+				});
+				const session = await connection.newSession({
+					cwd: packageDir,
+					mcpServers: [
+						{
+							name: "turnshape",
+							command: process.execPath,
+							args: [mcpServerPath],
+							env: [],
+						},
+					],
+				});
+				const result = await connection.prompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: marker }],
+				});
+				assert.equal(result.stopReason, "end_turn");
+
+				const agentText = (update) =>
+					update.sessionUpdate === "agent_message_chunk" &&
+					update.content?.type === "text"
+						? update.content.text
+						: null;
+				const toolCallIndex = updates.findIndex((update) =>
+					["tool_call", "tool_call_update"].includes(update.sessionUpdate),
+				);
+				assert.notEqual(
+					toolCallIndex,
+					-1,
+					`turn must contain a tool call; saw: ${JSON.stringify(updates.map((update) => update.sessionUpdate))}`,
+				);
+				assert.ok(
+					updates
+						.slice(0, toolCallIndex)
+						.some((update) => agentText(update)?.includes(preToolText)),
+					"assistant text before the tool call must be emitted",
+				);
+				assert.ok(
+					updates
+						.slice(toolCallIndex)
+						.some((update) => agentText(update)?.includes(finalText)),
+					`assistant text after the tool call must be emitted, not suppressed as a duplicate; saw: ${JSON.stringify(
+						updates.map(agentText).filter((text) => text !== null),
+					)}`,
+				);
+			},
+			{ ANTHROPIC_BASE_URL: mock.baseUrl, CLAUDE_CONFIG_DIR: configDir },
+			() => new RecordingClient(),
+		);
+	} finally {
+		await mock.stop();
+		// The CLI can still be flushing session history as it exits, so retry
+		// past the ENOTEMPTY that a concurrent write leaves behind.
+		await rm(configDir, {
+			recursive: true,
+			force: true,
+			maxRetries: 10,
+			retryDelay: 100,
+		});
 	}
 });
