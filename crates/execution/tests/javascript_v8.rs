@@ -3116,6 +3116,74 @@ if (typeof toNamespacedPath !== "function") throw new Error("path package export
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }
 
+fn javascript_execution_v8_realpath_sync_propagates_unexpected_segment_errno() {
+    let temp = tempdir().expect("create temp dir");
+    let mut engine = support::javascript_engine();
+    let context = engine.create_context(CreateJavascriptContextRequest {
+        vm_id: String::from("vm-js"),
+        bootstrap_module: None,
+        compile_cache_root: None,
+    });
+
+    let execution = engine
+        .start_execution(StartJavascriptExecutionRequest {
+            limits: Default::default(),
+            argv0: None,
+            guest_runtime: Default::default(),
+            vm_id: String::from("vm-js"),
+            context_id: context.context_id,
+            argv: vec![String::from("./entry.mjs")],
+            env: BTreeMap::new(),
+            cwd: temp.path().to_path_buf(),
+            wasm_module_bytes: None,
+            inline_code: Some(String::from(
+                r#"
+import fs from "node:fs";
+
+// A segment lstat that fails with an errno other than ENOENT/ENOTDIR/ELOOP must
+// abort the resolution instead of returning the partially resolved prefix.
+const originalLstatSync = fs.lstatSync;
+fs.lstatSync = function patchedLstatSync(target, ...rest) {
+  if (target === "/denied") {
+    const error = new Error("EACCES: permission denied, lstat '/denied'");
+    error.code = "EACCES";
+    error.errno = -13;
+    error.syscall = "lstat";
+    error.path = target;
+    throw error;
+  }
+  return originalLstatSync.call(fs, target, ...rest);
+};
+
+let resolved = null;
+let thrown = null;
+try {
+  resolved = fs.realpathSync("/denied/nested/file.txt");
+} catch (error) {
+  thrown = error;
+} finally {
+  fs.lstatSync = originalLstatSync;
+}
+
+if (thrown === null) throw new Error(`expected realpathSync to throw, got ${resolved}`);
+if (thrown.code !== "EACCES") throw new Error(`expected EACCES, got ${thrown.code}: ${thrown.message}`);
+if (thrown.errno !== -13) throw new Error(`expected errno -13, got ${thrown.errno}`);
+if (thrown.syscall !== "realpath") throw new Error(`expected realpath syscall, got ${thrown.syscall}`);
+if (thrown.path !== "/denied/nested/file.txt") throw new Error(`expected the requested path, got ${thrown.path}`);
+if (!thrown.message.includes("EACCES: permission denied, realpath '/denied/nested/file.txt'")) {
+  throw new Error(`unexpected realpath error message: ${thrown.message}`);
+}
+"#,
+            )),
+        })
+        .expect("start JavaScript execution");
+
+    let result = execution.wait().expect("wait for JavaScript execution");
+    let stderr = String::from_utf8(result.stderr).expect("stderr utf8");
+    assert_eq!(result.exit_code, 0, "unexpected stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}
+
 fn javascript_execution_v8_child_process_conformance_matches_host_node() {
     let temp = tempdir().expect("create temp dir");
     write_fixture(
@@ -7188,6 +7256,7 @@ fn javascript_v8_suite() {
     javascript_execution_v8_timer_callbacks_fire_and_clear_correctly();
     javascript_execution_v8_readline_polyfill_emits_lines();
     javascript_execution_v8_builtin_wrappers_expose_common_named_exports();
+    javascript_execution_v8_realpath_sync_propagates_unexpected_segment_errno();
     javascript_execution_v8_child_process_conformance_matches_host_node();
     javascript_execution_v8_web_stream_globals_support_basic_io();
     javascript_execution_v8_text_codec_streams_support_pipe_through();

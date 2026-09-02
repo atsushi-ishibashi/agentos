@@ -2013,6 +2013,10 @@ function createFsError(code, message, syscall, path) {
 function bridgeErrorText(err) {
   return String(err?.message ?? err ?? "");
 }
+function fsErrorDetail(err) {
+  const match = bridgeErrorText(err).match(/^[A-Z][A-Z0-9_]*: ([^,]+)/);
+  return match ? match[1] : "unexpected error";
+}
 function bridgeErrorCode(err) {
   const msg = bridgeErrorText(err);
   if (msg.includes("ENOENT") || msg.includes("entry not found") || msg.includes("no such file or directory") || msg.includes("not found")) {
@@ -4038,7 +4042,16 @@ var fs = {
             enoent.path = raw;
             throw enoent;
           }
-          break;
+          // Any other errno (EACCES, EIO, ...) is fatal for the resolution:
+          // returning the partially resolved path here would silently drop the
+          // remaining segments and hand the caller a valid-looking wrong path.
+          const code = typeof err.code === "string" && err.code ? err.code : "EIO";
+          throw createFsError(
+            code,
+            `${code}: ${fsErrorDetail(err)}, realpath '${raw}'`,
+            "realpath",
+            raw
+          );
         }
       }
       return "/" + resolved.join("/") || "/";
