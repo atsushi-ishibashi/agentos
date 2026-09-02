@@ -92,6 +92,29 @@ async function withMcp() {
 	// docs:end mcp
 }
 
+// ── Replacing the system prompt ───────────────────────────────────
+//
+// By default the agent runs on Claude Code's built-in system prompt and your
+// instructions are appended to it. That preset describes a coding CLI, so an
+// agent that is not one pays ~16K tokens a turn to be told about an
+// environment its users never see. `replace` mode drops the preset and runs
+// on your instructions alone.
+async function withCustomSystemPrompt() {
+	// docs:start system-prompt-mode
+	await agent.sessions.open({
+		agent: "claude",
+		env: {
+			ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY!,
+			ACP_SYSTEM_PROMPT_MODE: "replace",
+		},
+		// Skip the agentOS instructions too for a prompt that is entirely yours
+		skipOsInstructions: true,
+		additionalInstructions:
+			"You are a support agent for Example Corp. Answer from the knowledge base under /home/agentos/kb and never mention files or shell commands.",
+	});
+	// docs:end system-prompt-mode
+}
+
 // ── Skills + MCP together ─────────────────────────────────────────
 async function withSkillAndMcp() {
 	const skill = `---
@@ -146,4 +169,10 @@ Write commit messages in the imperative mood and keep the subject under 50 chara
 	console.log(result.message?.content ?? []);
 }
 
-export { quickStart, withSkill, withMcp, withSkillAndMcp };
+export {
+	quickStart,
+	withSkill,
+	withMcp,
+	withCustomSystemPrompt,
+	withSkillAndMcp,
+};

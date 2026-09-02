@@ -6,6 +6,10 @@
  * The upstream adapter delegates to an SDK that supports effort controls, but
  * that adapter version does not publish them through ACP configOptions. Keep
  * the extension here until AgentOS can consume a newer VM-compatible release.
+ *
+ * The launcher also translates the adapter-neutral `ACP_APPEND_SYSTEM_PROMPT`
+ * and `ACP_SYSTEM_PROMPT_MODE` launch contract into the SDK's `systemPrompt`
+ * option, so a caller can append to the `claude_code` preset or replace it.
  */
 
 import {
@@ -16,6 +20,13 @@ import {
 	applyEnvironmentSettings,
 	loadManagedSettings,
 } from "@agentclientprotocol/claude-agent-acp/dist/utils.js";
+import {
+	SYSTEM_PROMPT_ENV,
+	SYSTEM_PROMPT_MODE_ENV,
+	parseSystemPromptMode,
+	resolveSystemPrompt,
+	withSystemPrompt,
+} from "./system-prompt.js";
 
 type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 type ModelInfo = {
@@ -144,12 +155,35 @@ type AgentPrototype = {
 	setSessionConfigOption(
 		params: Record<string, unknown>,
 	): Promise<Record<string, unknown>>;
+	createSession(
+		params: Record<string, unknown>,
+		creationOpts?: Record<string, unknown>,
+	): Promise<Record<string, unknown>>;
 };
 
 const prototype = ClaudeAcpAgent.prototype as unknown as AgentPrototype;
 const upstreamNewSession = prototype.newSession;
 const upstreamResumeSession = prototype.unstable_resumeSession;
 const upstreamSetConfigOption = prototype.setSessionConfigOption;
+const upstreamCreateSession = prototype.createSession;
+
+// Resolve the launch contract once, before the ACP server starts, so an
+// unusable prompt policy fails the adapter with a named error on stderr instead
+// of silently running every session on the preset the caller asked to replace.
+const systemPrompt = resolveSystemPrompt(
+	parseSystemPromptMode(process.env[SYSTEM_PROMPT_MODE_ENV]),
+	process.env[SYSTEM_PROMPT_ENV],
+);
+
+// Every entry point (new, resume, load, fork) funnels through createSession, so
+// patching it once applies the prompt to restored sessions too.
+prototype.createSession = async function (params, creationOpts) {
+	return await upstreamCreateSession.call(
+		this,
+		withSystemPrompt(params, systemPrompt),
+		creationOpts,
+	);
+};
 
 prototype.newSession = async function (params) {
 	const response = await upstreamNewSession.call(this, params);
