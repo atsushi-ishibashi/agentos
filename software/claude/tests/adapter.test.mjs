@@ -10,6 +10,13 @@ import {
 	ndJsonStream,
 } from "@agentclientprotocol/sdk";
 import { LLMock } from "@copilotkit/llmock";
+import {
+	SYSTEM_PROMPT_ENV,
+	SYSTEM_PROMPT_MODE_ENV,
+	parseSystemPromptMode,
+	resolveSystemPrompt,
+	withSystemPrompt,
+} from "../dist/system-prompt.js";
 
 const packageDir = resolvePath(import.meta.dirname, "..");
 const adapterPath = resolvePath(packageDir, "dist", "adapter.js");
@@ -237,5 +244,148 @@ test("published Claude Agent ACP prompts a second process while the first remain
 		);
 	} finally {
 		await mock.stop();
+	}
+});
+
+test("parses the system-prompt mode launch contract", () => {
+	assert.equal(parseSystemPromptMode(undefined), "preset-append");
+	assert.equal(parseSystemPromptMode("  "), "preset-append");
+	assert.equal(parseSystemPromptMode(" replace "), "replace");
+	assert.equal(parseSystemPromptMode("preset-append"), "preset-append");
+	for (const value of ["Replace", "append", "preset", "true"]) {
+		assert.throws(
+			() => parseSystemPromptMode(value),
+			(error) => error.message.includes(SYSTEM_PROMPT_MODE_ENV),
+			`expected ${value} to fail with a named error`,
+		);
+	}
+});
+
+test("resolves the SDK system prompt for each mode", () => {
+	assert.equal(resolveSystemPrompt("preset-append", undefined), undefined);
+	assert.equal(resolveSystemPrompt("preset-append", ""), undefined);
+	assert.deepEqual(resolveSystemPrompt("preset-append", "# agentOS"), {
+		append: "# agentOS",
+	});
+	assert.equal(resolveSystemPrompt("replace", "# agentOS"), "# agentOS");
+	for (const value of [undefined, "", "   "]) {
+		assert.throws(
+			() => resolveSystemPrompt("replace", value),
+			(error) =>
+				error.message.includes(SYSTEM_PROMPT_MODE_ENV) &&
+				error.message.includes(SYSTEM_PROMPT_ENV),
+			`expected replace with ${JSON.stringify(value)} to fail`,
+		);
+	}
+});
+
+test("applies the resolved prompt to session meta without mutating params", () => {
+	const params = {
+		cwd: "/home/agentos",
+		_meta: { claudeCode: { options: { model: "x" } } },
+	};
+	const merged = withSystemPrompt(params, { append: "# agentOS" });
+
+	assert.deepEqual(merged._meta.systemPrompt, { append: "# agentOS" });
+	assert.deepEqual(merged._meta.claudeCode, { options: { model: "x" } });
+	assert.equal(merged.cwd, "/home/agentos");
+	assert.equal(params._meta.systemPrompt, undefined);
+	assert.equal(withSystemPrompt(params, undefined), params);
+	assert.equal(
+		withSystemPrompt({ _meta: { systemPrompt: "stale" } }, "# agentOS")._meta
+			.systemPrompt,
+		"# agentOS",
+	);
+});
+
+test("published Claude Agent ACP appends to or replaces the claude_code preset", async () => {
+	async function systemPromptSentToModel(extraEnv) {
+		const mock = new LLMock({ port: 0, logLevel: "silent" });
+		mock.addFixtures([
+			{
+				match: { userMessage: "Reply with system-prompt" },
+				response: { content: "system-prompt" },
+			},
+		]);
+		const baseUrl = await mock.start();
+		try {
+			await withAdapter(
+				async (connection) => {
+					await connection.initialize({
+						protocolVersion: PROTOCOL_VERSION,
+						clientCapabilities: {},
+						clientInfo: { name: "agentos-test", version: "0.0.1" },
+					});
+					const session = await connection.newSession({
+						cwd: packageDir,
+						mcpServers: [],
+					});
+					const result = await connection.prompt({
+						sessionId: session.sessionId,
+						prompt: [{ type: "text", text: "Reply with system-prompt" }],
+					});
+					assert.equal(result.stopReason, "end_turn");
+				},
+				{ ANTHROPIC_BASE_URL: baseUrl, ...extraEnv },
+			);
+			// Claude Code also issues small toolless background calls; the main
+			// turn is the request that carries the tool schema.
+			const request = mock
+				.getRequests()
+				.find((entry) => (entry.body?.tools ?? []).length > 0);
+			assert.ok(request, "expected a tool-carrying request to reach the mock model");
+			return (request.body.messages ?? [])
+				.filter((message) => message.role === "system")
+				.map((message) => message.content)
+				.join("\n");
+		} finally {
+			await mock.stop();
+		}
+	}
+
+	const appended = await systemPromptSentToModel({
+		[SYSTEM_PROMPT_ENV]: "# agentOS instructions marker",
+	});
+	assert.match(appended, /You are Claude Code/);
+	assert.match(appended, /# agentOS instructions marker/);
+
+	const replaced = await systemPromptSentToModel({
+		[SYSTEM_PROMPT_ENV]: "# agentOS instructions marker",
+		[SYSTEM_PROMPT_MODE_ENV]: "replace",
+	});
+	assert.match(replaced, /# agentOS instructions marker/);
+	assert.doesNotMatch(replaced, /You are Claude Code/);
+	assert.ok(
+		replaced.length * 10 < appended.length,
+		`expected replace mode to drop the preset, got ${replaced.length} of ${appended.length} characters`,
+	);
+});
+
+test("published Claude Agent ACP fails fast on an unusable system-prompt mode", async () => {
+	for (const env of [
+		{ [SYSTEM_PROMPT_MODE_ENV]: "preset" },
+		{ [SYSTEM_PROMPT_MODE_ENV]: "replace" },
+	]) {
+		const child = spawn(process.execPath, [adapterPath], {
+			cwd: packageDir,
+			env: {
+				...process.env,
+				CLAUDE_CODE_EXECUTABLE: claudePath,
+				ANTHROPIC_API_KEY: "agentos-test-key",
+				DISABLE_TELEMETRY: "1",
+				[SYSTEM_PROMPT_ENV]: "",
+				...env,
+			},
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stderr = "";
+		child.stderr.setEncoding("utf8");
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		const [code] = await once(child, "exit");
+
+		assert.notEqual(code, 0);
+		assert.match(stderr, new RegExp(SYSTEM_PROMPT_MODE_ENV));
 	}
 });

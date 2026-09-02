@@ -43,6 +43,19 @@ Expose extra tools to the agent by passing `mcpServers` to `openSession`. Both l
 **Pre-install `npx`-launched servers.** A local server started with `npx -y …` writes install progress to **stdout** on its first run, which corrupts the MCP stdio handshake (you'll see `Connection closed`). Pre-install it in the VM so `npx` is silent — `await agent.process.exec("npm install -g @modelcontextprotocol/server-filesystem")` before the session — or pin the package and point `command` at the installed binary.
 </Note>
 
+## System prompt
+
+Instructions you pass to `openSession` (`additionalInstructions`, plus the agentOS instructions unless you set `skipOsInstructions`) are appended to Claude Code's built-in system prompt.
+
+Set `ACP_SYSTEM_PROMPT_MODE` on the session's `env` to change that:
+
+- `preset-append` (default) — keep Claude Code's built-in prompt and append your instructions.
+- `replace` — drop the built-in prompt and send your instructions as the entire system prompt.
+
+<CodeSnippet file="examples/claude/client.ts" title="client.ts" region="system-prompt-mode" />
+
+The built-in prompt is a large (~16K token) description of a coding CLI. For an agent that is not one, `replace` both removes instructions that describe an environment your users never see and keeps that context off every turn. `replace` needs instructions to replace it with: a session with no instructions at all fails rather than quietly falling back to the built-in prompt, as does an unrecognized mode.
+
 ## Customizing the agent
 
 Claude Code is a built-in agent, but it's just a software package under the hood. To ship your own ACP adapter, swap the underlying agent SDK, or register a tweaked build as a new agent, see [Custom Agents](/agentos/docs/agents/custom).
