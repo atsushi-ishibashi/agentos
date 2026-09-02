@@ -4,6 +4,8 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { Readable, Writable } from "node:stream";
 import { resolve as resolvePath } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import {
 	ClientSideConnection,
 	PROTOCOL_VERSION,
@@ -14,6 +16,11 @@ import { LLMock } from "@copilotkit/llmock";
 const packageDir = resolvePath(import.meta.dirname, "..");
 const adapterPath = resolvePath(packageDir, "dist", "adapter.js");
 const claudePath = resolvePath(packageDir, "dist", "claude-cli.mjs");
+const mcpServerPath = resolvePath(
+	import.meta.dirname,
+	"fixtures",
+	"mcp-stdio-server.mjs",
+);
 
 class TestClient {
 	async writeTextFile() {
@@ -237,5 +244,67 @@ test("published Claude Agent ACP prompts a second process while the first remain
 		);
 	} finally {
 		await mock.stop();
+	}
+});
+
+test("published Claude Agent ACP preserves configured MCP server names in tool names", async () => {
+	const mock = new LLMock({ port: 0, logLevel: "silent" });
+	mock.addFixtures([
+		{
+			match: { userMessage: "Reply with mcp-name-check" },
+			response: { content: "mcp-name-check" },
+		},
+	]);
+	const baseUrl = await mock.start();
+	// Isolate the CLI config so host-level MCP servers cannot join the tool list.
+	const configDir = await mkdtemp(resolvePath(tmpdir(), "agentos-claude-mcp-"));
+	try {
+		await withAdapter(
+			async (connection) => {
+				await connection.initialize({
+					protocolVersion: PROTOCOL_VERSION,
+					clientCapabilities: {},
+					clientInfo: { name: "agentos-test", version: "0.0.1" },
+				});
+				const session = await connection.newSession({
+					cwd: packageDir,
+					mcpServers: [
+						{
+							name: "deepwiki",
+							command: process.execPath,
+							args: [mcpServerPath],
+							env: [],
+						},
+					],
+				});
+				const result = await connection.prompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "Reply with mcp-name-check" }],
+				});
+				assert.equal(result.stopReason, "end_turn");
+				const toolNames = mock
+					.getRequests()
+					.flatMap((entry) => entry.body?.tools ?? [])
+					.map((tool) => tool.function?.name)
+					.filter((name) => typeof name === "string");
+				assert.ok(
+					toolNames.includes("mcp__deepwiki__ask_question"),
+					`configured MCP server name must survive verbatim; saw: ${JSON.stringify(toolNames.filter((name) => name.startsWith("mcp__")))}`,
+				);
+				assert.deepEqual(
+					toolNames.filter(
+						(name) =>
+							name.startsWith("mcp__") &&
+							!name.startsWith("mcp__deepwiki__"),
+					),
+					[],
+					"MCP servers must not be renamed (e.g. to index-based mcp__mcp-1__ names)",
+				);
+			},
+			{ ANTHROPIC_BASE_URL: baseUrl, CLAUDE_CONFIG_DIR: configDir },
+		);
+	} finally {
+		await mock.stop();
+		await rm(configDir, { recursive: true, force: true });
 	}
 });
