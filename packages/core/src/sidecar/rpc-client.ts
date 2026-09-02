@@ -42,9 +42,6 @@ import type {
 const SYNTHETIC_PID_BASE = 1_000_000;
 const MISSING_EXIT_EVENT_GRACE_MS = 500;
 const PROTECTED_READ_ONLY_GUEST_ROOTS = ["/etc/agentos"] as const;
-const TRAILING_OUTPUT_DRAIN_INTERVAL_MS = 10;
-const TRAILING_OUTPUT_DRAIN_MAX_MS = 250;
-const TRAILING_OUTPUT_DRAIN_QUIET_TURNS = 2;
 
 function shouldLogStructuredSidecarEvent(name: string): boolean {
 	const normalized = name.toLowerCase();
@@ -82,16 +79,6 @@ function logStructuredSidecarEvent(
 			? `[agent-os] sidecar ${name}: ${formatted}`
 			: `[agent-os] sidecar ${name}`,
 	);
-}
-
-async function drainTrailingProcessOutputTurn(delayMs = 0): Promise<void> {
-	// Native-sidecar `process_output` events can lag one macrotask behind the
-	// terminal `process_exited` notification for very short-lived processes, and
-	// under suite load the sidecar event pump can need a little extra time to
-	// flush delayed output through its listener callbacks.
-	await new Promise<void>((resolve) => {
-		setTimeout(resolve, delayMs);
-	});
 }
 
 const PREFERRED_SIGNAL_NAMES = [
@@ -324,7 +311,6 @@ interface TrackedProcessEntry {
 	pendingKillSignal: number | null;
 	waitWithFallbackPromise: Promise<number> | null;
 	hostExitObservedAt: number | null;
-	outputGeneration: number;
 }
 
 interface NativeSidecarKernelProxyOptions {
@@ -610,8 +596,6 @@ export class NativeSidecarKernelProxy {
 				? await readExitCode().catch(() => shellExitCode)
 				: shellExitCode;
 
-			await drainTrailingProcessOutputTurn();
-
 			return {
 				exitCode,
 				stdout: Buffer.concat(
@@ -696,8 +680,6 @@ export class NativeSidecarKernelProxy {
 							});
 						})
 					: await waitPromise;
-
-			await drainTrailingProcessOutputTurn();
 
 			return {
 				exitCode,
@@ -793,7 +775,6 @@ export class NativeSidecarKernelProxy {
 			pendingKillSignal: null,
 			waitWithFallbackPromise: null,
 			hostExitObservedAt: null,
-			outputGeneration: 0,
 		};
 		this.trackedProcesses.set(pid, entry);
 		this.trackedProcessesById.set(processId, entry);
@@ -830,11 +811,7 @@ export class NativeSidecarKernelProxy {
 					await this.signalProcess(entry, pendingSignal);
 				});
 			},
-			wait: async () => {
-				const exitCode = await this.waitForTrackedProcess(entry);
-				await this.drainTrailingProcessOutput(entry);
-				return exitCode;
-			},
+			wait: () => this.waitForTrackedProcess(entry),
 			get exitCode() {
 				return entry.exitCode;
 			},
@@ -1792,35 +1769,6 @@ export class NativeSidecarKernelProxy {
 		}
 	}
 
-	private async drainTrailingProcessOutput(
-		entry: TrackedProcessEntry,
-	): Promise<void> {
-		if (entry.onStdout.size === 0 && entry.onStderr.size === 0) {
-			return;
-		}
-
-		let observedGeneration = entry.outputGeneration;
-		let quietTurns = 0;
-		let delayMs = 0;
-		const deadline = Date.now() + TRAILING_OUTPUT_DRAIN_MAX_MS;
-
-		while (quietTurns < TRAILING_OUTPUT_DRAIN_QUIET_TURNS) {
-			const remainingMs = deadline - Date.now();
-			if (remainingMs <= 0) {
-				return;
-			}
-
-			await drainTrailingProcessOutputTurn(Math.min(delayMs, remainingMs));
-			if (entry.outputGeneration === observedGeneration) {
-				quietTurns += 1;
-			} else {
-				observedGeneration = entry.outputGeneration;
-				quietTurns = 0;
-			}
-			delayMs = TRAILING_OUTPUT_DRAIN_INTERVAL_MS;
-		}
-	}
-
 	private async startTrackedProcess(entry: TrackedProcessEntry): Promise<void> {
 		await this.waitForMountReconfigure();
 		const started = await this.client.execute(this.session, this.vm, {
@@ -1872,7 +1820,6 @@ export class NativeSidecarKernelProxy {
 					if (!entry) {
 						continue;
 					}
-					entry.outputGeneration += 1;
 					void this.refreshProcessSnapshot().catch(() => {});
 					this.scheduleSignalStateRefresh(entry);
 					const chunk = event.payload.chunk;
@@ -1930,27 +1877,21 @@ export class NativeSidecarKernelProxy {
 		entry.exitTime = Date.now();
 		this.updateTrackedProcessSnapshot(entry);
 		entry.resolveWait(exitCode);
-		// Release per-process tracking now that the process has terminated so these
-		// maps/Sets don't grow without bound. Defer the release until trailing
-		// output has drained: `wait()`'s drain and late `process_output` events
-		// still need the entry + its listeners during the drain window. The exited
-		// record lives on in `processes` for listing.
-		void this.releaseProcessTrackingAfterDrain(entry);
+		// The sidecar emits every `process_output` event for a process before its
+		// terminal `process_exited` event, so no output can still be in flight
+		// here. Release per-process tracking immediately so these maps/Sets don't
+		// grow without bound; the exited record lives on in `processes` for
+		// listing.
+		this.releaseProcessTracking(entry);
 	}
 
-	private async releaseProcessTrackingAfterDrain(
-		entry: TrackedProcessEntry,
-	): Promise<void> {
-		try {
-			await this.drainTrailingProcessOutput(entry);
-		} finally {
-			this.trackedProcesses.delete(entry.pid);
-			this.trackedProcessesById.delete(entry.processId);
-			this.signalRefreshes.delete(entry.pid);
-			this.signalStates.delete(entry.pid);
-			entry.onStdout.clear();
-			entry.onStderr.clear();
-		}
+	private releaseProcessTracking(entry: TrackedProcessEntry): void {
+		this.trackedProcesses.delete(entry.pid);
+		this.trackedProcessesById.delete(entry.processId);
+		this.signalRefreshes.delete(entry.pid);
+		this.signalStates.delete(entry.pid);
+		entry.onStdout.clear();
+		entry.onStderr.clear();
 	}
 
 	private waitForTrackedProcess(entry: TrackedProcessEntry): Promise<number> {

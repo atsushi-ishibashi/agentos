@@ -75,21 +75,6 @@ export function serializeMountConfigForSidecar(
 const SYNTHETIC_PID_BASE = 1_000_000;
 const MISSING_EXIT_EVENT_GRACE_MS = 500;
 const PROTECTED_READ_ONLY_GUEST_ROOTS = ["/etc/agentos"] as const;
-const TRAILING_OUTPUT_DRAIN_INTERVAL_MS = 10;
-const TRAILING_OUTPUT_DRAIN_MAX_MS = 250;
-const TRAILING_OUTPUT_DRAIN_QUIET_TURNS = 2;
-
-async function drainTrailingProcessOutputTurn(
-	delayMs = 0,
-): Promise<void> {
-	// Native-sidecar `process_output` events can lag one macrotask behind the
-	// terminal `process_exited` notification for very short-lived processes, and
-	// under suite load the sidecar event pump can need a little extra time to
-	// flush delayed output through its listener callbacks.
-	await new Promise<void>((resolve) => {
-		setTimeout(resolve, delayMs);
-	});
-}
 
 const PREFERRED_SIGNAL_NAMES = [
 	"SIGHUP",
@@ -324,7 +309,6 @@ interface TrackedProcessEntry {
 	pendingKillSignal: number | null;
 	waitWithFallbackPromise: Promise<number> | null;
 	hostExitObservedAt: number | null;
-	outputGeneration: number;
 	exitViaEvent: boolean;
 }
 
@@ -508,8 +492,6 @@ export class NativeSidecarKernelProxy {
 				? await readExitCode().catch(() => shellExitCode)
 				: shellExitCode;
 
-			await drainTrailingProcessOutputTurn();
-
 			return {
 				exitCode,
 				stdout: Buffer.concat(
@@ -669,7 +651,6 @@ export class NativeSidecarKernelProxy {
 			pendingKillSignal: null,
 			waitWithFallbackPromise: null,
 			hostExitObservedAt: null,
-			outputGeneration: 0,
 			exitViaEvent: false,
 		};
 		this.trackedProcesses.set(pid, entry);
@@ -717,11 +698,7 @@ export class NativeSidecarKernelProxy {
 					this.finishProcess(entry, 128 + signal);
 				}
 			},
-			wait: async () => {
-				const exitCode = await this.waitForTrackedProcess(entry);
-				await this.drainTrailingProcessOutput(entry);
-				return exitCode;
-			},
+			wait: () => this.waitForTrackedProcess(entry),
 			get exitCode() {
 				return entry.exitCode;
 			},
@@ -1490,37 +1467,6 @@ export class NativeSidecarKernelProxy {
 		}
 	}
 
-	private async drainTrailingProcessOutput(
-		entry: TrackedProcessEntry,
-	): Promise<void> {
-		if (entry.onStdout.size === 0 && entry.onStderr.size === 0) {
-			return;
-		}
-
-		let observedGeneration = entry.outputGeneration;
-		let quietTurns = 0;
-		let delayMs = 0;
-		const deadline = Date.now() + TRAILING_OUTPUT_DRAIN_MAX_MS;
-
-		while (quietTurns < TRAILING_OUTPUT_DRAIN_QUIET_TURNS) {
-			const remainingMs = deadline - Date.now();
-			if (remainingMs <= 0) {
-				return;
-			}
-
-			await drainTrailingProcessOutputTurn(
-				Math.min(delayMs, remainingMs),
-			);
-			if (entry.outputGeneration === observedGeneration) {
-				quietTurns += 1;
-			} else {
-				observedGeneration = entry.outputGeneration;
-				quietTurns = 0;
-			}
-			delayMs = TRAILING_OUTPUT_DRAIN_INTERVAL_MS;
-		}
-	}
-
 	private async startTrackedProcess(entry: TrackedProcessEntry): Promise<void> {
 		const started = await this.client.execute(this.session, this.vm, {
 			processId: entry.processId,
@@ -1567,7 +1513,6 @@ export class NativeSidecarKernelProxy {
 					if (!entry) {
 						continue;
 					}
-					entry.outputGeneration += 1;
 					void this.refreshProcessSnapshot().catch(() => {});
 					if (!this.signalRefreshes.has(entry.pid)) {
 						this.signalRefreshes.set(
