@@ -10,6 +10,7 @@ import {
 	ndJsonStream,
 } from "@agentclientprotocol/sdk";
 import { LLMock } from "@copilotkit/llmock";
+import { startParallelToolsMock } from "./fixtures/anthropic-parallel-tools-server.mjs";
 
 const packageDir = resolvePath(import.meta.dirname, "..");
 const adapterPath = resolvePath(packageDir, "dist", "adapter.js");
@@ -31,7 +32,7 @@ class TestClient {
 	async sessionUpdate() {}
 }
 
-async function withAdapter(run, extraEnv = {}) {
+async function withAdapter(run, extraEnv = {}, newClient = () => new TestClient()) {
 	const child = spawn(process.execPath, [adapterPath], {
 		cwd: packageDir,
 			env: {
@@ -49,7 +50,7 @@ async function withAdapter(run, extraEnv = {}) {
 		stderr += chunk;
 	});
 	const connection = new ClientSideConnection(
-		() => new TestClient(),
+		newClient,
 		ndJsonStream(
 			Writable.toWeb(child.stdin),
 			Readable.toWeb(child.stdout),
@@ -238,4 +239,88 @@ test("published Claude Agent ACP prompts a second process while the first remain
 	} finally {
 		await mock.stop();
 	}
+});
+
+test("published Claude Agent ACP completes each tool call when its result arrives", async () => {
+	// Two Bash calls issued in one assistant message, finishing seconds apart.
+	// Completing them in bulk at end of turn would land both updates together,
+	// so the gap between them is what this test locks in.
+	const marker = "agentos-parallel-tool-completion";
+	const fastToolId = "toolu_agentos_fast";
+	const slowToolId = "toolu_agentos_slow";
+	const slowSeconds = 3;
+	const mock = await startParallelToolsMock({
+		marker,
+		finalText: "parallel-tool-completion-done",
+		tools: [
+			{
+				id: fastToolId,
+				name: "Bash",
+				input: { command: "echo fast-tool", description: "fast tool" },
+			},
+			{
+				id: slowToolId,
+				name: "Bash",
+				// Exits non-zero so the `is_error` tool result maps to "failed".
+				input: {
+					command: `sleep ${slowSeconds}; exit 3`,
+					description: "slow tool",
+				},
+			},
+		],
+	});
+	const statusUpdates = [];
+	class RecordingClient extends TestClient {
+		async requestPermission(params) {
+			const allowed =
+				params.options.find((option) => option.kind?.startsWith("allow")) ??
+				params.options[0];
+			return allowed
+				? { outcome: { outcome: "selected", optionId: allowed.optionId } }
+				: { outcome: { outcome: "cancelled" } };
+		}
+
+		async sessionUpdate({ update }) {
+			if (update.sessionUpdate !== "tool_call_update" || !update.status) return;
+			statusUpdates.push({
+				toolCallId: update.toolCallId,
+				status: update.status,
+				at: Date.now(),
+			});
+		}
+	}
+	try {
+		await withAdapter(
+			async (connection) => {
+				await connection.initialize({
+					protocolVersion: PROTOCOL_VERSION,
+					clientCapabilities: {},
+					clientInfo: { name: "agentos-test", version: "0.0.1" },
+				});
+				const session = await connection.newSession({
+					cwd: packageDir,
+					mcpServers: [],
+				});
+				const result = await connection.prompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: marker }],
+				});
+				assert.equal(result.stopReason, "end_turn");
+			},
+			{ ANTHROPIC_BASE_URL: mock.baseUrl },
+			() => new RecordingClient(),
+		);
+	} finally {
+		await mock.stop();
+	}
+	const fast = statusUpdates.find((update) => update.toolCallId === fastToolId);
+	const slow = statusUpdates.find((update) => update.toolCallId === slowToolId);
+	assert.ok(fast, "the fast tool call should reach a terminal status");
+	assert.ok(slow, "the slow tool call should reach a terminal status");
+	assert.equal(fast.status, "completed");
+	assert.equal(slow.status, "failed");
+	assert.ok(
+		slow.at - fast.at >= 1_000,
+		`tool calls should complete as their results arrive, but the updates landed ${slow.at - fast.at}ms apart`,
+	);
 });
