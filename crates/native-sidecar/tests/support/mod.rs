@@ -347,7 +347,6 @@ pub fn try_collect_process_output_wire_with_timeout(
     let deadline = Instant::now() + timeout;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut exit = None;
 
     loop {
         let event = sidecar
@@ -382,7 +381,15 @@ pub fn try_collect_process_output_wire_with_timeout(
                 agentos_native_sidecar::wire::EventPayload::ProcessExitedEvent(exited)
                     if exited.process_id == process_id =>
                 {
-                    exit = Some((exited.exit_code, Instant::now()));
+                    // The sidecar emits every process_output event before the
+                    // terminal process_exited event, so returning here must not
+                    // truncate output. Waiting past the terminal event would
+                    // mask an ordering regression instead of failing on it.
+                    return Ok((
+                        process_stream_to_string(&stdout),
+                        process_stream_to_string(&stderr),
+                        exited.exit_code,
+                    ));
                 }
                 agentos_native_sidecar::wire::EventPayload::ProcessExitedEvent(_)
                 | agentos_native_sidecar::wire::EventPayload::VmLifecycleEvent(_)
@@ -390,16 +397,6 @@ pub fn try_collect_process_output_wire_with_timeout(
                 | agentos_native_sidecar::wire::EventPayload::ExecutionOutputEvent(_)
                 | agentos_native_sidecar::wire::EventPayload::ExecutionCompletedEvent(_)
                 | agentos_native_sidecar::wire::EventPayload::ExtEnvelope(_) => {}
-            }
-        }
-
-        if let Some((exit_code, seen_at)) = exit {
-            if Instant::now().duration_since(seen_at) >= Duration::from_millis(200) {
-                return Ok((
-                    process_stream_to_string(&stdout),
-                    process_stream_to_string(&stderr),
-                    exit_code,
-                ));
             }
         }
 
