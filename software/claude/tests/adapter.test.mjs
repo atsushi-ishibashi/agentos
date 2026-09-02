@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { resolve as resolvePath } from "node:path";
 import {
 	ClientSideConnection,
 	PROTOCOL_VERSION,
@@ -152,6 +154,71 @@ test("published Claude Agent ACP creates a session with the packaged upstream CL
 			clearTimeout(timeout);
 		}
 	});
+});
+
+const WORKSPACE_SKILL_NAME = "agentos-workspace-probe";
+const WORKSPACE_SKILL_DESCRIPTION =
+	"Probe skill proving agentOS loads workspace .claude/skills for Claude Code.";
+
+// Regression guard: the packaged agent must scan the session workspace for
+// project skills. Claude Code skips `.claude/skills` discovery in bare mode
+// (`--bare` / `CLAUDE_CODE_SIMPLE`) and whenever the `project` setting source is
+// disabled, and it does so silently -- the skills simply never reach the model.
+test("published Claude Agent ACP loads workspace .claude/skills", async () => {
+	const workspace = await mkdtemp(join(tmpdir(), "agentos-claude-skill-"));
+	// An empty config dir keeps the developer's own ~/.claude/skills out of the
+	// request, so a match can only come from the workspace itself.
+	const configDir = await mkdtemp(join(tmpdir(), "agentos-claude-config-"));
+	const skillDir = join(workspace, ".claude", "skills", WORKSPACE_SKILL_NAME);
+	await mkdir(skillDir, { recursive: true });
+	await writeFile(
+		join(skillDir, "SKILL.md"),
+		`---\nname: ${WORKSPACE_SKILL_NAME}\ndescription: ${WORKSPACE_SKILL_DESCRIPTION}\n---\n\nReply with workspace-skill-loaded when asked to probe.\n`,
+	);
+	const mock = new LLMock({ port: 0, logLevel: "silent" });
+	mock.addFixtures([
+		{
+			match: { userMessage: "Reply with workspace-skill-probe" },
+			response: { content: "workspace-skill-probe" },
+		},
+	]);
+	const baseUrl = await mock.start();
+	try {
+		await withAdapter(
+			async (connection) => {
+				await connection.initialize({
+					protocolVersion: PROTOCOL_VERSION,
+					clientCapabilities: {},
+					clientInfo: { name: "agentos-test", version: "0.0.1" },
+				});
+				const session = await connection.newSession({
+					cwd: workspace,
+					mcpServers: [],
+				});
+				const result = await connection.prompt({
+					sessionId: session.sessionId,
+					prompt: [{ type: "text", text: "Reply with workspace-skill-probe" }],
+				});
+				assert.equal(result.stopReason, "end_turn");
+				const requests = mock.getRequests();
+				assert.ok(requests.length >= 1);
+				const serialized = JSON.stringify(requests.at(-1)?.body ?? {});
+				assert.ok(
+					serialized.includes(WORKSPACE_SKILL_NAME),
+					"workspace skill name should reach the model",
+				);
+				assert.ok(
+					serialized.includes(WORKSPACE_SKILL_DESCRIPTION),
+					"workspace skill description should reach the model",
+				);
+			},
+			{ ANTHROPIC_BASE_URL: baseUrl, CLAUDE_CONFIG_DIR: configDir },
+		);
+	} finally {
+		await mock.stop();
+		await rm(workspace, { recursive: true, force: true });
+		await rm(configDir, { recursive: true, force: true });
+	}
 });
 
 test("published Claude Agent ACP completes sequential prompts against LLMock", async () => {

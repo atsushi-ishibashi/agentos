@@ -31,6 +31,8 @@ See [Models & Credentials](/agentos/docs/models-and-credentials), and Claude Cod
 
 Claude Code discovers [agent skills](https://docs.claude.com/en/docs/claude-code/skills) from `SKILL.md` files under its skills directory. Write the skill into the VM before creating a session and Claude Code loads it automatically.
 
+Both scopes are scanned: user skills in `/home/agentos/.claude/skills`, and project skills in `.claude/skills` under the session's `cwd` and its parent directories up to the home directory.
+
 <CodeSnippet file="examples/claude/client.ts" title="client.ts" region="skill" />
 
 ## MCP servers
